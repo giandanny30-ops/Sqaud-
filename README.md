@@ -153,7 +153,44 @@ Pregled podešavanja:
 /info-status
 ```
 
-## 6. Slash komande
+## 6. Staff prijave i Ticket sistem
+
+Podesi kanal u koji staff dobija prijave i opcionalnu staff ulogu:
+
+```text
+/staff-podesi kanal:#staff-prijave uloga:@Staff
+```
+
+Postavi Staff panel u trenutni ili izabrani kanal:
+
+```text
+/staff-postavi
+/staff-postavi kanal:#prijave
+```
+
+Korisnik klikom na `Staff Apply` dobija privatni formular. Nakon slanja,
+prijava se šalje samo u podešeni staff kanal.
+
+Podesi kategoriju za privatne tickete i staff ulogu:
+
+```text
+/ticket-podesi kategorija:TICKETS uloga:@Staff
+```
+
+Postavi Ticket panel:
+
+```text
+/ticket-postavi
+/ticket-postavi kanal:#podrska
+```
+
+Klik na `Otvori Tiket` pravi privatni kanal za korisnika i staff. Jedan
+korisnik može imati samo jedan otvoren tiket, a tiket se zatvara dugmetom
+`Zatvori tiket`.
+
+Svi embed-i koriste crvenu boju i kompaktan prikaz bez `>` oznaka.
+
+## 7. Slash komande
 
 ```text
 /setkanal
@@ -165,9 +202,13 @@ Pregled podešavanja:
 /info-podesi
 /info-postavi
 /info-status
+/staff-podesi
+/staff-postavi
+/ticket-podesi
+/ticket-postavi
 ```
 
-## 7. Sve prefix komande
+## 8. Sve prefix komande
 
 Prefix je:
 
@@ -287,7 +328,7 @@ Prefix je:
 .pomoc 3
 ```
 
-## 8. Podaci
+## 9. Podaci
 
 Bot sam pravi fajl:
 
@@ -301,12 +342,12 @@ poruke.
 
 Redovno napravi backup tog fajla.
 
-## 9. Provjera ovog paketa
+## 10. Provjera ovog paketa
 
 Provjereno:
 
 - 70 prefix komandi
-- 9 slash komandi
+- 13 slash komandi
 - nema dupliranih naziva komandi
 - Python sintaksa prolazi bez greške
 - nema hardkodovanog Discord tokena

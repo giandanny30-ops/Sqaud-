@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 import random
+import re
 import sys
 from discord.ext import commands
 from discord import app_commands
@@ -16,12 +17,36 @@ VERSION    = "v4.0"
 TOKEN      = os.environ.get("DISCORD_TOKEN")
 BOT_PREFIX = "."
 
-_LP = 0xB39DDB  # Svetlo ljubičasta
+_LP = 0xE53935  # Crvena za sve embed poruke
 
 try:
     sys.stdout.reconfigure(line_buffering=True)
 except Exception:
     pass
+
+# Uklanja Discord blockquote oznake iz svih embed poruka.
+# Ovo važi za opise, field vrijednosti, footer i author tekst,
+# pa nijedan embed više neće prikazivati neželjeni znak ">".
+_ORIGINAL_EMBED_TO_DICT = discord.Embed.to_dict
+
+def _remove_embed_blockquotes(value):
+    if isinstance(value, str):
+        cleaned = re.sub(r"(?m)^> ?", "", value)
+        return re.sub(r"\n{2,}", "\n", cleaned).strip()
+    if isinstance(value, list):
+        return [_remove_embed_blockquotes(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            key: _remove_embed_blockquotes(item)
+            for key, item in value.items()
+        }
+    return value
+
+def _clean_embed_to_dict(self):
+    payload = _ORIGINAL_EMBED_TO_DICT(self)
+    return _remove_embed_blockquotes(payload)
+
+discord.Embed.to_dict = _clean_embed_to_dict
 
 # ══════════════════════════════════════════════
 #              DATA — JSON fajl
@@ -44,6 +69,7 @@ def load_data() -> dict:
         "albumi": {},
         "zakletva": {},
         "welcome_greetings": {},
+        "support": {},
     }
 
 def save_data(data: dict):
@@ -208,6 +234,30 @@ def get_info(data: dict, guild_id: int) -> dict:
         "channel_id": None,
         "gws_channel_id": None,
         "events_channel_id": None,
+    }
+    for k, v in defaults.items():
+        if k not in cfg:
+            cfg[k] = v
+    return cfg
+
+def get_support(data: dict, guild_id: int) -> dict:
+    """Podešavanja Staff prijava i ticket sistema po serveru."""
+    if "support" not in data:
+        data["support"] = {}
+    key = str(guild_id)
+    if key not in data["support"]:
+        data["support"][key] = {
+            "staff_channel_id": None,
+            "staff_role_id": None,
+            "ticket_category_id": None,
+            "ticket_panel_channel_id": None,
+        }
+    cfg = data["support"][key]
+    defaults = {
+        "staff_channel_id": None,
+        "staff_role_id": None,
+        "ticket_category_id": None,
+        "ticket_panel_channel_id": None,
     }
     for k, v in defaults.items():
         if k not in cfg:
@@ -437,6 +487,7 @@ bot = commands.Bot(command_prefix=BOT_PREFIX, intents=intents, help_command=None
 # Svaka welcome poruka može imati samo jedan uspješan klik.
 WELCOME_GREETINGS = set()
 WELCOME_GREETING_LOCK = asyncio.Lock()
+PERSISTENT_VIEWS_REGISTERED = False
 
 class WelcomeView(discord.ui.View):
     """Dugmad koja se prikazuju ispod welcome poruke."""
@@ -673,12 +724,300 @@ class InfoView(discord.ui.View):
         embed.set_footer(text=f"{BOT_NAME} {VERSION} • GWS & Events")
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
+class StaffApplicationModal(discord.ui.Modal, title="Staff prijava"):
+    godine = discord.ui.TextInput(
+        label="Koliko imaš godina?",
+        placeholder="Npr. 18",
+        max_length=3,
+        required=True,
+    )
+    iskustvo = discord.ui.TextInput(
+        label="Prethodno iskustvo",
+        placeholder="Napiši ukratko gdje si ranije bio/bila staff.",
+        style=discord.TextStyle.paragraph,
+        max_length=800,
+        required=True,
+    )
+    motivacija = discord.ui.TextInput(
+        label="Zašto želiš biti staff?",
+        placeholder="Šta bi donio/donijela našem serveru?",
+        style=discord.TextStyle.paragraph,
+        max_length=1000,
+        required=True,
+    )
+    aktivnost = discord.ui.TextInput(
+        label="Aktivnost i dostupnost",
+        placeholder="Koliko često si online i kada si dostupan/dostupna?",
+        style=discord.TextStyle.paragraph,
+        max_length=800,
+        required=True,
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if interaction.guild is None:
+            await interaction.response.send_message(
+                "Ova prijava se može poslati samo na serveru.", ephemeral=True
+            )
+            return
+
+        data = load_data()
+        cfg = get_support(data, interaction.guild.id)
+        channel_id = cfg.get("staff_channel_id")
+        staff_channel = interaction.guild.get_channel(channel_id) if channel_id else None
+        if staff_channel is None or not hasattr(staff_channel, "send"):
+            await interaction.response.send_message(
+                "Staff prijave trenutno nisu podešene. Obrati se administratoru.",
+                ephemeral=True,
+            )
+            return
+
+        embed = discord.Embed(
+            title="📋 Nova Staff prijava",
+            description=(
+                f"Prijava korisnika {interaction.user.mention} "
+                f"(**{interaction.user.display_name}**)"
+            ),
+            color=_LP,
+        )
+        embed.add_field(name="📌 Godine", value=str(self.godine.value), inline=True)
+        embed.add_field(name="🕒 Aktivnost", value=str(self.aktivnost.value), inline=False)
+        embed.add_field(name="🎓 Prethodno iskustvo", value=str(self.iskustvo.value), inline=False)
+        embed.add_field(name="💡 Motivacija", value=str(self.motivacija.value), inline=False)
+        embed.set_footer(text=f"{BOT_NAME} {VERSION} • Staff prijava")
+
+        staff_role = interaction.guild.get_role(cfg.get("staff_role_id")) if cfg.get("staff_role_id") else None
+        content = staff_role.mention if staff_role else None
+        try:
+            await staff_channel.send(content=content, embed=embed)
+        except discord.Forbidden:
+            await interaction.response.send_message(
+                "Ne mogu poslati prijavu u staff kanal. Provjeri dozvole bota.",
+                ephemeral=True,
+            )
+            return
+        except discord.HTTPException:
+            await interaction.response.send_message(
+                "Prijava nije mogla biti poslata. Pokušaj ponovo.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.send_message(
+            "✅ Prijava je poslata staff timu. Hvala ti!",
+            ephemeral=True,
+        )
+
+class StaffPanelView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Staff Apply",
+        emoji="📋",
+        style=discord.ButtonStyle.danger,
+        custom_id="squad_staff_apply",
+    )
+    async def staff_apply(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ):
+        if interaction.user.bot:
+            await interaction.response.send_message(
+                "Botovi ne mogu slati prijave.", ephemeral=True
+            )
+            return
+        await interaction.response.send_modal(StaffApplicationModal())
+
+class TicketCloseView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Zatvori tiket",
+        emoji="🔒",
+        style=discord.ButtonStyle.danger,
+        custom_id="squad_ticket_close",
+    )
+    async def close_ticket(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ):
+        if interaction.guild is None or interaction.channel is None:
+            await interaction.response.send_message(
+                "Ovaj tiket više nije dostupan.", ephemeral=True
+            )
+            return
+
+        topic = getattr(interaction.channel, "topic", "") or ""
+        owner_id = None
+        if topic.startswith("squad-ticket:"):
+            try:
+                owner_id = int(topic.split(":", 1)[1])
+            except (TypeError, ValueError):
+                owner_id = None
+
+        data = load_data()
+        cfg = get_support(data, interaction.guild.id)
+        staff_role = (
+            interaction.guild.get_role(cfg.get("staff_role_id"))
+            if cfg.get("staff_role_id")
+            else None
+        )
+        is_staff = (
+            interaction.user.guild_permissions.administrator
+            or interaction.user.guild_permissions.manage_channels
+            or (staff_role is not None and staff_role in getattr(interaction.user, "roles", []))
+        )
+        if owner_id != interaction.user.id and not is_staff:
+            await interaction.response.send_message(
+                "Samo vlasnik ticketa ili staff može zatvoriti ovaj tiket.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.send_message(
+            "🔒 Tiket se zatvara...", ephemeral=True
+        )
+        await asyncio.sleep(1)
+        try:
+            await interaction.channel.delete(reason="SQUAD ticket zatvoren")
+        except discord.Forbidden:
+            pass
+
+class TicketPanelView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Otvori Tiket",
+        emoji="🎫",
+        style=discord.ButtonStyle.danger,
+        custom_id="squad_ticket_open",
+    )
+    async def open_ticket(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ):
+        if interaction.guild is None:
+            await interaction.response.send_message(
+                "Ticketi rade samo na serveru.", ephemeral=True
+            )
+            return
+
+        existing = next(
+            (
+                channel
+                for channel in interaction.guild.text_channels
+                if (getattr(channel, "topic", "") or "") == f"squad-ticket:{interaction.user.id}"
+            ),
+            None,
+        )
+        if existing:
+            await interaction.response.send_message(
+                f"Već imaš otvoren tiket: {existing.mention}",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        data = load_data()
+        cfg = get_support(data, interaction.guild.id)
+        category = (
+            interaction.guild.get_channel(cfg.get("ticket_category_id"))
+            if cfg.get("ticket_category_id")
+            else getattr(interaction.channel, "category", None)
+        )
+        staff_role = (
+            interaction.guild.get_role(cfg.get("staff_role_id"))
+            if cfg.get("staff_role_id")
+            else None
+        )
+        safe_name = re.sub(
+            r"[^a-z0-9-]+",
+            "-",
+            interaction.user.name.lower(),
+        ).strip("-")[:20] or str(interaction.user.id)
+        overwrites = {
+            interaction.guild.default_role: discord.PermissionOverwrite(
+                view_channel=False
+            ),
+            interaction.user: discord.PermissionOverwrite(
+                view_channel=True,
+                send_messages=True,
+                read_message_history=True,
+                attach_files=True,
+            ),
+        }
+        if staff_role:
+            overwrites[staff_role] = discord.PermissionOverwrite(
+                view_channel=True,
+                send_messages=True,
+                read_message_history=True,
+                manage_messages=True,
+            )
+        if interaction.guild.me:
+            overwrites[interaction.guild.me] = discord.PermissionOverwrite(
+                view_channel=True,
+                send_messages=True,
+                read_message_history=True,
+                manage_channels=True,
+                manage_messages=True,
+            )
+
+        try:
+            ticket_channel = await interaction.guild.create_text_channel(
+                name=f"ticket-{safe_name}",
+                category=category if isinstance(category, discord.CategoryChannel) else None,
+                overwrites=overwrites,
+                topic=f"squad-ticket:{interaction.user.id}",
+                reason="SQUAD ticket otvoren",
+            )
+        except discord.Forbidden:
+            await interaction.edit_original_response(
+                content="Ne mogu otvoriti tiket. Provjeri Manage Channels dozvolu bota."
+            )
+            return
+        except discord.HTTPException:
+            await interaction.edit_original_response(
+                content="Ticket nije mogao biti otvoren. Pokušaj ponovo."
+            )
+            return
+
+        embed = discord.Embed(
+            title="🎫 Otvoren tiket",
+            description=(
+                f"Dobrodošao/la {interaction.user.mention}.\n"
+                "Napiši kako možemo pomoći i sačekaj odgovor staff tima."
+            ),
+            color=_LP,
+        )
+        embed.set_footer(text=f"{BOT_NAME} • Ticket Sistem")
+        staff_mention = staff_role.mention if staff_role else None
+        await ticket_channel.send(
+            content=staff_mention,
+            embed=embed,
+            view=TicketCloseView(),
+        )
+        await interaction.edit_original_response(
+            content=f"✅ Tvoj tiket je otvoren: {ticket_channel.mention}"
+        )
+
 # ══════════════════════════════════════════════
 #              EVENTS
 # ══════════════════════════════════════════════
 @bot.event
 async def on_ready():
+    global PERSISTENT_VIEWS_REGISTERED
     await bot.tree.sync()
+    if not PERSISTENT_VIEWS_REGISTERED:
+        bot.add_view(InfoView())
+        bot.add_view(StaffPanelView())
+        bot.add_view(TicketPanelView())
+        bot.add_view(TicketCloseView())
+        PERSISTENT_VIEWS_REGISTERED = True
     print(f"[{BOT_NAME} {VERSION}] Prijavljen kao {bot.user} ({bot.user.id})")
     print(f"[{BOT_NAME} {VERSION}] Prefix: '{BOT_PREFIX}' | Svi sistemi aktivni!")
 
@@ -710,14 +1049,14 @@ async def on_member_join(member: discord.Member):
 
     embed = discord.Embed(
         description=(
-            f"> 🌸 Dobrodošao/la {member.mention} na 🥂 **{member.guild.name}**! 🌿\n"
-            f">\n"
-            f"> 🌿 Pročitaj {pravila} i {chat}.\n"
-            f">\n"
-            f"> 💗 **Dobrodošao/la na party** — uzmi {chat}.\n"
-            f"> 🎶 Klikni na **PLAY** i ukrasi profil!\n"
-            f">\n"
-            f"> Sada nas je **{member.guild.member_count or '?'}** članova!"
+            f"🌸 Dobrodošao/la {member.mention} na 🥂 **{member.guild.name}**! 🌿\n"
+            f"\n"
+            f"🌿 Pročitaj {pravila} i {chat}.\n"
+            f"\n"
+            f"💗 **Dobrodošao/la na party** — uzmi {chat}.\n"
+            f"🎶 Klikni na **PLAY** i ukrasi profil!\n"
+            f"\n"
+            f"Sada nas je **{member.guild.member_count or '?'}** članova!"
         ),
         color=_LP,
     )
@@ -920,15 +1259,15 @@ async def welcome_test(interaction: discord.Interaction):
 
     embed = discord.Embed(
         description=(
-            f"> 🌸 Dobrodošao/la {interaction.user.mention} na 🥂 "
+            f"🌸 Dobrodošao/la {interaction.user.mention} na 🥂 "
             f"**{interaction.guild.name}**! 🌿\n"
-            f">\n"
-            f"> 🌿 Pročitaj {mention('pravila_channel_id', '#pravila')} i "
+            f"\n"
+            f"🌿 Pročitaj {mention('pravila_channel_id', '#pravila')} i "
             f"{mention('chat_channel_id', '#chat')}.\n"
-            f">\n"
-            f"> 💗 **Dobrodošao/la na party** — uzmi "
+            f"\n"
+            f"💗 **Dobrodošao/la na party** — uzmi "
             f"{mention('chat_channel_id', '#chat')}.\n"
-            f"> 🎶 Klikni na **PLAY** i ukrasi profil!"
+            f"🎶 Klikni na **PLAY** i ukrasi profil!"
         ),
         color=_LP,
     )
@@ -1063,6 +1402,168 @@ async def info_status(interaction: discord.Interaction):
         f"> **Events:** {mention(cfg.get('events_channel_id'))}"
     )
     await interaction.response.send_message(embed=embed, ephemeral=True)
+
+# ══════════════════════════════════════════════
+#   STAFF PRIJAVE I TICKET SISTEM
+# ══════════════════════════════════════════════
+@bot.tree.command(name="staff-podesi", description="[ADMIN] Podesi kanal i ulogu za Staff prijave")
+@app_commands.describe(
+    kanal="Kanal u koji stižu Staff prijave",
+    uloga="Staff uloga koja dobija obavijest (opcionalno)",
+)
+@app_commands.default_permissions(administrator=True)
+async def staff_podesi(
+    interaction: discord.Interaction,
+    kanal: discord.TextChannel,
+    uloga: discord.Role = None,
+):
+    if interaction.guild is None:
+        await interaction.response.send_message(
+            "Ova komanda se koristi samo na serveru.", ephemeral=True
+        )
+        return
+
+    data = load_data()
+    cfg = get_support(data, interaction.guild.id)
+    cfg["staff_channel_id"] = kanal.id
+    cfg["staff_role_id"] = uloga.id if uloga else None
+    save_data(data)
+
+    embed = discord.Embed(
+        title="✅ Staff sistem podešen",
+        description=(
+            f"**Kanal prijava:** {kanal.mention}\n"
+            f"**Staff uloga:** {uloga.mention if uloga else 'nije podešena'}"
+        ),
+        color=_LP,
+    )
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+@bot.tree.command(name="staff-postavi", description="[ADMIN] Postavi Staff Prijava panel")
+@app_commands.describe(kanal="Kanal za panel (opcionalno, podrazumijeva trenutni kanal)")
+@app_commands.default_permissions(administrator=True)
+async def staff_postavi(
+    interaction: discord.Interaction,
+    kanal: discord.TextChannel = None,
+):
+    if interaction.guild is None:
+        await interaction.response.send_message(
+            "Ova komanda se koristi samo na serveru.", ephemeral=True
+        )
+        return
+
+    target = kanal or interaction.channel
+    if not isinstance(target, discord.TextChannel):
+        await interaction.response.send_message(
+            "Izaberi tekstualni kanal za Staff panel.", ephemeral=True
+        )
+        return
+
+    embed = discord.Embed(
+        title="📋 STAFF PRIJAVA",
+        description=(
+            "Otvorene su prijave za Staff tim servera!\n"
+            "📌 Klikni dugme ispod i popuni svoje podatke.\n"
+            "🔒 Odgovori su privatni dok ne pošalješ prijavu."
+        ),
+        color=_LP,
+    )
+    embed.set_footer(text=f"{BOT_NAME} • Staff Prijava")
+    try:
+        await target.send(embed=embed, view=StaffPanelView())
+    except discord.Forbidden:
+        await interaction.response.send_message(
+            "Ne mogu poslati panel u taj kanal. Provjeri dozvole bota.",
+            ephemeral=True,
+        )
+        return
+
+    await interaction.response.send_message(
+        f"✅ Staff panel je postavljen u {target.mention}.",
+        ephemeral=True,
+    )
+
+@bot.tree.command(name="ticket-podesi", description="[ADMIN] Podesi kategoriju i ulogu za tickete")
+@app_commands.describe(
+    kategorija="Kategorija u kojoj će se otvarati privatni ticketi (opcionalno)",
+    uloga="Staff uloga koja vidi tickete (opcionalno)",
+)
+@app_commands.default_permissions(administrator=True)
+async def ticket_podesi(
+    interaction: discord.Interaction,
+    kategorija: discord.CategoryChannel = None,
+    uloga: discord.Role = None,
+):
+    if interaction.guild is None:
+        await interaction.response.send_message(
+            "Ova komanda se koristi samo na serveru.", ephemeral=True
+        )
+        return
+
+    data = load_data()
+    cfg = get_support(data, interaction.guild.id)
+    cfg["ticket_category_id"] = kategorija.id if kategorija else None
+    cfg["staff_role_id"] = uloga.id if uloga else cfg.get("staff_role_id")
+    save_data(data)
+
+    embed = discord.Embed(
+        title="✅ Ticket sistem podešen",
+        description=(
+            f"**Kategorija:** {kategorija.name if kategorija else 'trenutna kategorija'}\n"
+            f"**Staff uloga:** {uloga.mention if uloga else 'postojeća/podešena uloga'}"
+        ),
+        color=_LP,
+    )
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+@bot.tree.command(name="ticket-postavi", description="[ADMIN] Postavi panel za otvaranje ticketa")
+@app_commands.describe(kanal="Kanal za panel (opcionalno, podrazumijeva trenutni kanal)")
+@app_commands.default_permissions(administrator=True)
+async def ticket_postavi(
+    interaction: discord.Interaction,
+    kanal: discord.TextChannel = None,
+):
+    if interaction.guild is None:
+        await interaction.response.send_message(
+            "Ova komanda se koristi samo na serveru.", ephemeral=True
+        )
+        return
+
+    target = kanal or interaction.channel
+    if not isinstance(target, discord.TextChannel):
+        await interaction.response.send_message(
+            "Izaberi tekstualni kanal za Ticket panel.", ephemeral=True
+        )
+        return
+
+    data = load_data()
+    cfg = get_support(data, interaction.guild.id)
+    cfg["ticket_panel_channel_id"] = target.id
+    save_data(data)
+
+    embed = discord.Embed(
+        title="🎫 Otvori Tiket",
+        description=(
+            "Treba ti pomoć? Otvori tiket!\n"
+            "📩 Privatni kanal vide samo ti i staff.\n"
+            "📝 Opiši problem i sačekaj odgovor tima."
+        ),
+        color=_LP,
+    )
+    embed.set_footer(text=f"{BOT_NAME} • Ticket Sistem")
+    try:
+        await target.send(embed=embed, view=TicketPanelView())
+    except discord.Forbidden:
+        await interaction.response.send_message(
+            "Ne mogu poslati panel u taj kanal. Provjeri dozvole bota.",
+            ephemeral=True,
+        )
+        return
+
+    await interaction.response.send_message(
+        f"✅ Ticket panel je postavljen u {target.mention}.",
+        ephemeral=True,
+    )
 
 # ══════════════════════════════════════════════
 #   .veza @Korisnik — Prijedlog za vezu
